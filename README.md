@@ -30,7 +30,7 @@ LP Crate is intentionally dependency-free and deploys as a static site.
 | Metadata | MusicBrainz and Cover Art Archive HTTP APIs |
 | Export | Browser-native JSON, SVG, and Canvas APIs |
 | Deployment | GitHub Pages through GitHub Actions |
-| Validation | JavaScript syntax and static asset/UI smoke checks |
+| Validation | JavaScript syntax, static asset/UI smoke checks, and Node unit tests |
 
 The design keeps hosting simple and makes the core collection usable without a server. The trade-off is that data does not automatically sync between browsers or devices.
 
@@ -58,13 +58,14 @@ cd lp-crate
 
 Open `index.html` directly, or serve the directory with any static file server.
 
-Run the repository checks:
+Run the repository checks and unit tests:
 
 ```bash
 npm run check
+npm test
 ```
 
-This validates JavaScript syntax, required UI hooks, referenced assets, and the web app manifest.
+`npm run check` validates JavaScript syntax, required UI hooks, referenced assets, and the web app manifest. `npm test` runs the Node unit tests in `test/`.
 
 ## Project structure
 
@@ -74,12 +75,13 @@ styles.css               Responsive visual system and export styles
 app.js                   State, persistence, search, sorting, and export logic
 assets/                  Local sample artwork and fallback assets
 scripts/static-smoke.mjs Static repository checks
+test/                    Node unit tests
 .github/workflows/       GitHub Pages deployment
 ```
 
 ## Deployment
 
-Every push to `main` runs the static check and deploys the repository root to GitHub Pages.
+Every push to `main` runs the static check and unit tests (`npm run check` and `npm test`) before deploying the repository root to GitHub Pages.
 
 ## Current limitations
 

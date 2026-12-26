@@ -233,7 +233,7 @@
           </label>
           <label class="field">
             <span>가격</span>
-            <input id="priceInput" name="price" type="number" min="0" step="1000" inputmode="numeric" placeholder="예: 45000">
+            <input id="priceInput" name="price" type="number" min="0" step="1" inputmode="numeric" placeholder="예: 45000">
           </label>
           <label class="field">
             <span>수량</span>
@@ -251,6 +251,10 @@
             <span>표지 파일</span>
             <input id="coverFileInput" type="file" accept="image/*">
           </label>
+          <div class="field cover-reset-field">
+            <span>표지 초기화</span>
+            <button id="clearCoverButton" type="button">표지 삭제</button>
+          </div>
         </div>
 
         <label class="field notes-field">

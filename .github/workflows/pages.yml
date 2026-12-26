@@ -28,6 +28,9 @@ jobs:
       - name: Run static smoke check
         run: npm run check
 
+      - name: Run unit tests
+        run: npm test
+
       - name: Configure Pages
         uses: actions/configure-pages@v5
 

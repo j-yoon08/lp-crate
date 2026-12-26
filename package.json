@@ -6,6 +6,7 @@
   "license": "MIT",
   "scripts": {
     "check": "node --check app.js && node scripts/static-smoke.mjs",
-    "smoke": "node scripts/static-smoke.mjs"
+    "smoke": "node scripts/static-smoke.mjs",
+    "test": "node --test"
   }
 }

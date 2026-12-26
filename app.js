@@ -1,4 +1,5 @@
 const STORAGE_KEY = "lp-crate.records.v1";
+const STORAGE_META_KEY = "lp-crate.records.meta.v1";
 const PREFS_KEY = "lp-crate.prefs.v1";
 const PLACEHOLDER_COVER = "./assets/record-placeholder.svg";
 const MUSICBRAINZ_RELEASE_GROUP_URL = "https://musicbrainz.org/ws/2/release-group/";
@@ -11,6 +12,7 @@ const COVER_UPLOAD_LIMIT_BYTES = 900_000;
 const PNG_EXPORT_LAYOUT_SIZE = 1080;
 const PNG_EXPORT_SCALE = 3;
 const STORAGE_BACKUP_PREFIX = "lp-crate.recovered";
+const MAX_STORAGE_BACKUPS = 3;
 const VIEW_MODES = new Set(["board", "wall"]);
 const THEMES = new Set(["light", "dark"]);
 const STATUSES = new Set(["owned", "wishlist"]);
@@ -171,12 +173,27 @@ const state = {
   dragId: null,
   dragCatalogResultId: null,
   coverDraft: "",
+  coverRemoved: false,
+  initialCoverUrl: "",
+  dialogBaseRecord: null,
   albumResults: [],
   albumLookupController: null,
+  albumApplyToken: 0,
+  albumApplyController: null,
   catalogQuery: "",
   catalogResults: [],
   catalogSearchController: null,
-  pendingCatalogAdds: new Set()
+  pendingCatalogAdds: new Set(),
+  pendingCatalogAddControllers: new Map(),
+  collectionGeneration: 0,
+  isRefreshing: false,
+  refreshController: null,
+  refreshSnapshotIds: new Set(),
+  baseRecords: [],
+  lastSyncedRecordsRaw: null,
+  recordsRevision: null,
+  recordsReplaceToken: null,
+  preservedCorruptKeys: new Set()
 };
 
 const els = {
@@ -233,6 +250,7 @@ const els = {
   tagsInput: document.querySelector("#tagsInput"),
   coverInput: document.querySelector("#coverInput"),
   coverFileInput: document.querySelector("#coverFileInput"),
+  clearCoverButton: document.querySelector("#clearCoverButton"),
   notesInput: document.querySelector("#notesInput"),
   albumLookupInput: document.querySelector("#albumLookupInput"),
   albumLookupButton: document.querySelector("#albumLookupButton"),
@@ -241,109 +259,666 @@ const els = {
   lookupSourceLink: document.querySelector("#lookupSourceLink")
 };
 
-function backUpInvalidStorage(key, rawValue, reason) {
-  const backupKey = `${STORAGE_BACKUP_PREFIX}.${key}.${Date.now()}`;
+function getStorage() {
   try {
-    localStorage.setItem(backupKey, rawValue);
+    return localStorage;
   } catch (error) {
-    console.warn(`손상된 저장소 백업에 실패했습니다: ${key}`, error);
+    console.warn("브라우저 저장소에 접근할 수 없습니다.", error);
+    return null;
   }
-  localStorage.removeItem(key);
-  console.warn(`저장된 ${key} 값을 복구하지 못해 기본값으로 시작합니다.`, reason);
-  setCatalogStatus("저장된 데이터 일부가 손상되어 기본값으로 복구했습니다.", "warning");
 }
 
-function parseStoredJson(key, fallback) {
-  const rawValue = localStorage.getItem(key);
+function safeStorageGet(key) {
+  const storage = getStorage();
+  if (!storage) return { ok: false, value: null, error: new Error("Storage unavailable") };
+  try {
+    return { ok: true, value: storage.getItem(key), error: null };
+  } catch (error) {
+    console.warn(`저장소 읽기에 실패했습니다: ${key}`, error);
+    return { ok: false, value: null, error };
+  }
+}
+
+function safeStorageSet(key, value) {
+  const storage = getStorage();
+  if (!storage) return { ok: false, error: new Error("Storage unavailable") };
+  try {
+    storage.setItem(key, value);
+    return { ok: true, error: null };
+  } catch (error) {
+    return { ok: false, error };
+  }
+}
+
+function safeStorageRemove(key) {
+  const storage = getStorage();
+  if (!storage) return false;
+  try {
+    storage.removeItem(key);
+    return true;
+  } catch (error) {
+    console.warn(`저장소 삭제에 실패했습니다: ${key}`, error);
+    return false;
+  }
+}
+
+function listStorageBackupKeys(storage = getStorage()) {
+  if (!storage) return [];
+  const keys = [];
+  try {
+    for (let index = 0; index < storage.length; index += 1) {
+      const key = storage.key(index);
+      if (typeof key === "string" && key.startsWith(`${STORAGE_BACKUP_PREFIX}.`)) {
+        keys.push(key);
+      }
+    }
+  } catch (error) {
+    console.warn("백업 키 목록을 확인하지 못했습니다.", error);
+  }
+  return keys.sort((a, b) => {
+    const timeA = Number(a.split(".").pop()) || 0;
+    const timeB = Number(b.split(".").pop()) || 0;
+    return timeA - timeB || a.localeCompare(b);
+  });
+}
+
+function pruneStorageBackups(maxKeep = 0, excludeKey = "") {
+  const storage = getStorage();
+  if (!storage) return [];
+  const keys = listStorageBackupKeys(storage).filter(key => key !== excludeKey);
+  const removeCount = Math.max(0, keys.length - Math.max(0, maxKeep));
+  const removed = [];
+  for (let index = 0; index < removeCount; index += 1) {
+    const key = keys[index];
+    const read = safeStorageGet(key);
+    if (safeStorageRemove(key) && read.ok && read.value !== null) {
+      removed.push({ key, value: read.value });
+    }
+  }
+  return removed;
+}
+
+function backUpInvalidStorage(key, rawValue, reason) {
+  const backupKey = `${STORAGE_BACKUP_PREFIX}.${key}.${Date.now()}`;
+  const removedBackups = [];
+  let result = safeStorageSet(backupKey, rawValue);
+  if (!result.ok) {
+    const existingBackups = listStorageBackupKeys()
+      .filter(existingKey => existingKey !== backupKey)
+      .map(existingKey => {
+        const read = safeStorageGet(existingKey);
+        return read.ok && read.value !== null ? { key: existingKey, value: read.value } : null;
+      })
+      .filter(Boolean);
+    for (const entry of existingBackups) {
+      if (safeStorageRemove(entry.key)) {
+        removedBackups.push(entry);
+        result = safeStorageSet(backupKey, rawValue);
+        if (result.ok) break;
+      }
+    }
+    if (!result.ok) {
+      for (const entry of removedBackups) {
+        safeStorageSet(entry.key, entry.value);
+      }
+    }
+  }
+
+  if (result.ok) {
+    removedBackups.push(...pruneStorageBackups(MAX_STORAGE_BACKUPS - 1, backupKey));
+    safeStorageRemove(key);
+    state.preservedCorruptKeys.delete(key);
+    console.warn(`저장된 ${key} 값을 복구하지 못해 기본값으로 시작합니다.`, reason);
+    setCatalogStatus("저장된 데이터 일부가 손상되어 기본값으로 복구했습니다.", "warning");
+    return { backedUp: true, backupKey, removedBackups };
+  }
+
+  state.preservedCorruptKeys.add(key);
+  console.warn(`손상된 저장소 백업에 실패해 원본을 보존합니다: ${key}`, result.error, reason);
+  try {
+    downloadBlob(`${backupKey}.json`, String(rawValue ?? ""), "application/json");
+  } catch (downloadError) {
+    console.warn(`손상된 저장소 파일 다운로드에 실패했습니다: ${key}`, downloadError);
+  }
+  setCatalogStatus("저장 공간이 부족해 손상된 데이터를 브라우저에 백업하지 못했습니다. 원본을 보존하고 파일 다운로드를 시도했습니다.", "warning");
+  return { backedUp: false, backupKey, removedBackups: [] };
+}
+
+function parseStoredJson(key, fallback, { recoverInvalid = true } = {}) {
+  const readResult = safeStorageGet(key);
+  if (!readResult.ok) {
+    setCatalogStatus("브라우저 저장소에 접근할 수 없어 임시 모드로 실행합니다.", "warning");
+    return fallback;
+  }
+  const rawValue = readResult.value;
   if (!rawValue) return fallback;
 
   try {
     return JSON.parse(rawValue);
   } catch (error) {
-    backUpInvalidStorage(key, rawValue, error);
+    if (recoverInvalid) backUpInvalidStorage(key, rawValue, error);
     return fallback;
   }
 }
 
+function isPlainRecordObject(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function readStoredMeta() {
+  const readResult = safeStorageGet(STORAGE_META_KEY);
+  if (!readResult.ok || !readResult.value) return { revision: null, replaceToken: null };
+  try {
+    const parsed = JSON.parse(readResult.value);
+    return {
+      revision: typeof parsed?.revision === "string" ? parsed.revision : null,
+      replaceToken: typeof parsed?.replaceToken === "string" ? parsed.replaceToken : null
+    };
+  } catch {
+    return { revision: null, replaceToken: null };
+  }
+}
+
+function createRevision() {
+  return `${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
+}
+
+function stableLegacyId(item, index, usedIds) {
+  const source = JSON.stringify(item) || "";
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < source.length; i += 1) {
+    hash ^= source.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  const base = `legacy-${index}-${(hash >>> 0).toString(16)}`;
+  let candidate = base;
+  let suffix = 1;
+  while (usedIds.has(candidate)) {
+    suffix += 1;
+    candidate = `${base}-${suffix}`;
+  }
+  return candidate;
+}
+
+function loadRecordsFromStorage({ recoverInvalid = true } = {}) {
+  const readResult = safeStorageGet(STORAGE_KEY);
+  if (!readResult.ok) {
+    setCatalogStatus("브라우저 저장소에 접근할 수 없어 임시 모드로 실행합니다.", "warning");
+    return { records: [], raw: null, revision: null, replaceToken: null, storageUnavailable: true, invalid: false };
+  }
+
+  const rawValue = readResult.value;
+  const { revision, replaceToken } = readStoredMeta();
+  if (!rawValue) {
+    state.preservedCorruptKeys.delete(STORAGE_KEY);
+    return { records: [], raw: null, revision, replaceToken, storageUnavailable: false, invalid: false };
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(rawValue);
+  } catch (error) {
+    if (recoverInvalid) {
+      const backup = backUpInvalidStorage(STORAGE_KEY, rawValue, error);
+      return {
+        records: [],
+        raw: backup.backedUp ? null : rawValue,
+        revision,
+        replaceToken,
+        storageUnavailable: false,
+        invalid: !backup.backedUp
+      };
+    }
+    return { records: [], raw: rawValue, revision, replaceToken, storageUnavailable: false, invalid: true };
+  }
+
+  if (!Array.isArray(parsed)) {
+    if (recoverInvalid) {
+      const backup = backUpInvalidStorage(STORAGE_KEY, rawValue, "records must be an array");
+      return {
+        records: [],
+        raw: backup.backedUp ? null : rawValue,
+        revision,
+        replaceToken,
+        storageUnavailable: false,
+        invalid: !backup.backedUp
+      };
+    }
+    return { records: [], raw: rawValue, revision, replaceToken, storageUnavailable: false, invalid: true };
+  }
+
+  const usedIds = new Set(
+    parsed
+      .filter(isPlainRecordObject)
+      .map(item => stringField(item.id).trim())
+      .filter(Boolean)
+  );
+  const validItems = [];
+  let invalidCount = 0;
+  for (let index = 0; index < parsed.length; index += 1) {
+    const item = parsed[index];
+    if (isPlainRecordObject(item)) {
+      const explicitId = stringField(item.id).trim();
+      if (explicitId) {
+        validItems.push(normalizeRecord(item));
+      } else {
+        const fallbackId = stableLegacyId(item, index, usedIds);
+        usedIds.add(fallbackId);
+        validItems.push(normalizeRecord({ ...item, id: fallbackId }));
+      }
+    } else {
+      invalidCount += 1;
+    }
+  }
+
+  if (invalidCount > 0) {
+    if (!recoverInvalid) {
+      return { records: validItems, raw: rawValue, revision, replaceToken, storageUnavailable: false, invalid: true };
+    }
+    const backup = backUpInvalidStorage(STORAGE_KEY, rawValue, `${invalidCount} invalid record item(s)`);
+    if (backup.backedUp && validItems.length > 0) {
+      const serialized = JSON.stringify(validItems);
+      let writeResult = safeStorageSet(STORAGE_KEY, serialized);
+      let backupKept = true;
+      if (!writeResult.ok) {
+        safeStorageRemove(backup.backupKey);
+        backupKept = false;
+        writeResult = safeStorageSet(STORAGE_KEY, serialized);
+      }
+      if (writeResult.ok) {
+        if (!backupKept) {
+          try {
+            downloadBlob(`${backup.backupKey}.json`, String(rawValue ?? ""), "application/json");
+          } catch (downloadError) {
+            console.warn(`손상된 저장소 파일 다운로드에 실패했습니다: ${STORAGE_KEY}`, downloadError);
+          }
+        }
+        const nextRevision = createRevision();
+        const metaPayload = { revision: nextRevision, updatedAt: Date.now() };
+        if (replaceToken) metaPayload.replaceToken = replaceToken;
+        const metaResult = safeStorageSet(STORAGE_META_KEY, JSON.stringify(metaPayload));
+        const storedMeta = metaResult.ok ? { revision: nextRevision, replaceToken } : readStoredMeta();
+        setCatalogStatus("저장된 데이터 일부가 손상되어 유효한 항목만 복구했습니다.", "warning");
+        return {
+          records: validItems,
+          raw: serialized,
+          revision: storedMeta.revision,
+          replaceToken: storedMeta.replaceToken,
+          storageUnavailable: false,
+          invalid: false
+        };
+      }
+      const restored = safeStorageSet(STORAGE_KEY, rawValue);
+      for (let index = backup.removedBackups.length - 1; index >= 0; index -= 1) {
+        const entry = backup.removedBackups[index];
+        safeStorageSet(entry.key, entry.value);
+      }
+      state.preservedCorruptKeys.add(STORAGE_KEY);
+      try {
+        downloadBlob(`${backup.backupKey}.json`, String(rawValue ?? ""), "application/json");
+      } catch (downloadError) {
+        console.warn(`손상된 저장소 파일 다운로드에 실패했습니다: ${STORAGE_KEY}`, downloadError);
+      }
+      setCatalogStatus("저장 공간이 부족해 복구 결과를 저장하지 못했습니다. 원본을 보존하고 파일 다운로드를 시도했습니다.", "warning");
+      return {
+        records: validItems,
+        raw: restored.ok ? rawValue : null,
+        revision,
+        replaceToken,
+        storageUnavailable: false,
+        invalid: true
+      };
+    }
+    return {
+      records: validItems,
+      raw: backup.backedUp ? null : rawValue,
+      revision,
+      replaceToken,
+      storageUnavailable: false,
+      invalid: !backup.backedUp
+    };
+  }
+
+  state.preservedCorruptKeys.delete(STORAGE_KEY);
+  return { records: validItems, raw: rawValue, revision, replaceToken, storageUnavailable: false, invalid: false };
+}
+
 function load() {
-  const storedRecords = parseStoredJson(STORAGE_KEY, []);
-  if (Array.isArray(storedRecords)) {
-    state.records = storedRecords.map(normalizeRecord);
-  } else {
-    backUpInvalidStorage(STORAGE_KEY, JSON.stringify(storedRecords), "records must be an array");
+  try {
+    const loaded = loadRecordsFromStorage({ recoverInvalid: true });
+    state.records = loaded.records;
+    state.baseRecords = cloneRecords(loaded.records);
+    state.lastSyncedRecordsRaw = loaded.raw;
+    state.recordsRevision = loaded.revision;
+    state.recordsReplaceToken = loaded.replaceToken;
+
+    const prefs = parseStoredJson(PREFS_KEY, null, { recoverInvalid: true });
+    if (!prefs || typeof prefs !== "object" || Array.isArray(prefs)) return;
+
+    if (["all", "owned", "wishlist"].includes(prefs.filter)) state.filter = prefs.filter;
+    if (prefs.filter === "listening") state.filter = "owned";
+    if (typeof prefs.genre === "string" && prefs.genre) {
+      state.genre = prefs.genre === "all" ? "all" : genreForCollection(prefs.genre);
+    }
+    if (["manual", "artist", "year", "rating", "price", "quantity"].includes(prefs.sort)) state.sort = prefs.sort;
+    if (VIEW_MODES.has(prefs.viewMode)) state.viewMode = prefs.viewMode;
+    if (THEMES.has(prefs.theme)) state.theme = prefs.theme;
+
+    const columns = Number(prefs.columns);
+    if (Number.isFinite(columns)) state.columns = Math.min(8, Math.max(3, columns));
+  } catch (error) {
+    console.error("초기 데이터를 불러오는 중 오류가 발생했습니다.", error);
     state.records = [];
+    state.baseRecords = [];
+    setCatalogStatus("저장된 데이터를 불러오는 중 오류가 발생해 기본값으로 시작했습니다.", "warning");
   }
-
-  const prefs = parseStoredJson(PREFS_KEY, null);
-  if (!prefs || typeof prefs !== "object" || Array.isArray(prefs)) return;
-
-  if (["all", "owned", "wishlist"].includes(prefs.filter)) state.filter = prefs.filter;
-  if (prefs.filter === "listening") state.filter = "owned";
-  if (typeof prefs.genre === "string" && prefs.genre) {
-    state.genre = prefs.genre === "all" ? "all" : genreForCollection(prefs.genre);
-  }
-  if (["manual", "artist", "year", "rating", "price", "quantity"].includes(prefs.sort)) state.sort = prefs.sort;
-  if (VIEW_MODES.has(prefs.viewMode)) state.viewMode = prefs.viewMode;
-  if (THEMES.has(prefs.theme)) state.theme = prefs.theme;
-
-  const columns = Number(prefs.columns);
-  if (Number.isFinite(columns)) state.columns = Math.min(8, Math.max(3, columns));
 }
 
 function createId() {
   return window.crypto?.randomUUID ? window.crypto.randomUUID() : `record-${Date.now()}-${Math.random().toString(16).slice(2)}`;
 }
 
-function save() {
-  try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(state.records));
-    localStorage.setItem(PREFS_KEY, JSON.stringify({
-      filter: state.filter,
-      genre: state.genre,
-      sort: state.sort,
-      columns: state.columns,
-      viewMode: state.viewMode,
-      theme: state.theme
-    }));
-    return true;
-  } catch (error) {
-    console.error("컬렉션 저장에 실패했습니다.", error);
+function savePrefs() {
+  const payload = JSON.stringify({
+    filter: state.filter,
+    genre: state.genre,
+    sort: state.sort,
+    columns: state.columns,
+    viewMode: state.viewMode,
+    theme: state.theme
+  });
+  const result = safeStorageSet(PREFS_KEY, payload);
+  if (!result.ok) {
+    console.warn("보기 설정 저장에 실패했습니다.", result.error);
+    return false;
+  }
+  return true;
+}
+
+function saveRecords({ replaceAll = false, replaceToken = state.recordsReplaceToken } = {}) {
+  const serialized = JSON.stringify(state.records);
+  const writeResult = safeStorageSet(STORAGE_KEY, serialized);
+  if (!writeResult.ok) {
+    console.error("컬렉션 저장에 실패했습니다.", writeResult.error);
     setCatalogStatus("브라우저 저장 공간이 부족해 변경사항을 저장하지 못했습니다. 큰 표지 파일을 줄이거나 JSON으로 백업하세요.", "warning");
     return false;
   }
+
+  const nextRevision = createRevision();
+  const nextReplaceToken = replaceAll ? nextRevision : replaceToken;
+  const metaPayload = { revision: nextRevision, updatedAt: Date.now() };
+  if (nextReplaceToken) metaPayload.replaceToken = nextReplaceToken;
+  const metaResult = safeStorageSet(STORAGE_META_KEY, JSON.stringify(metaPayload));
+  state.lastSyncedRecordsRaw = serialized;
+  if (metaResult.ok) {
+    state.recordsRevision = nextRevision;
+    state.recordsReplaceToken = nextReplaceToken;
+  } else {
+    const storedMeta = readStoredMeta();
+    state.recordsRevision = storedMeta.revision;
+    state.recordsReplaceToken = storedMeta.replaceToken;
+  }
+  state.baseRecords = cloneRecords(state.records);
+  state.preservedCorruptKeys.delete(STORAGE_KEY);
+  return true;
+}
+
+function stringField(value) {
+  return typeof value === "string" || typeof value === "number" ? String(value) : "";
+}
+
+function normalizeRating(value) {
+  const numeric = Number(value);
+  if (!Number.isFinite(numeric) || numeric <= 0) return 0;
+  return Math.min(5, Math.max(0, numeric));
 }
 
 function normalizeRecord(record) {
+  const src = isPlainRecordObject(record) ? record : {};
+  const id = stringField(src.id).trim() || createId();
+  const condition = typeof src.condition === "string" && src.condition.trim() ? src.condition.trim() : "NM";
+  const cover = typeof src.cover === "string" && src.cover.trim() ? src.cover.trim() : PLACEHOLDER_COVER;
   return {
-    id: record.id || createId(),
-    title: String(record.title || "").trim(),
-    artist: String(record.artist || "").trim(),
-    year: String(record.year || "").trim(),
-    genre: genreForCollection(record.genre),
-    status: normalizeStatus(record.status),
-    condition: record.condition || "NM",
-    pressing: String(record.pressing || "").trim(),
-    rating: Number(record.rating || 0),
-    price: normalizePrice(record.price),
-    quantity: normalizeQuantity(record.quantity),
-    tags: Array.isArray(record.tags)
-      ? record.tags.map(String).filter(Boolean)
-      : String(record.tags || "").split(",").map(tag => tag.trim()).filter(Boolean),
-    cover: record.cover || PLACEHOLDER_COVER,
-    notes: String(record.notes || "")
+    id,
+    title: stringField(src.title).trim(),
+    artist: stringField(src.artist).trim(),
+    year: stringField(src.year).trim(),
+    genre: genreForCollection(stringField(src.genre)),
+    status: normalizeStatus(src.status),
+    condition,
+    pressing: stringField(src.pressing).trim(),
+    rating: normalizeRating(src.rating),
+    price: normalizePrice(src.price),
+    quantity: normalizeQuantity(src.quantity),
+    tags: Array.isArray(src.tags)
+      ? src.tags.filter(tag => typeof tag === "string" || typeof tag === "number").map(tag => String(tag).trim()).filter(Boolean)
+      : stringField(src.tags).split(",").map(tag => tag.trim()).filter(Boolean),
+    cover,
+    notes: stringField(src.notes)
+  };
+}
+
+function cloneRecord(record) {
+  return {
+    ...record,
+    tags: Array.isArray(record.tags) ? [...record.tags] : []
   };
 }
 
 function cloneRecords(records) {
-  return records.map(record => ({
-    ...record,
-    tags: Array.isArray(record.tags) ? [...record.tags] : []
-  }));
+  return records.map(cloneRecord);
+}
+
+const RECORD_SCALAR_FIELDS = [
+  "title",
+  "artist",
+  "year",
+  "genre",
+  "status",
+  "condition",
+  "pressing",
+  "rating",
+  "price",
+  "quantity",
+  "cover",
+  "notes"
+];
+
+function recordsEqual(a, b) {
+  if (!a || !b) return false;
+  for (const field of RECORD_SCALAR_FIELDS) {
+    if (a[field] !== b[field]) return false;
+  }
+  const tagsA = Array.isArray(a.tags) ? a.tags : [];
+  const tagsB = Array.isArray(b.tags) ? b.tags : [];
+  if (tagsA.length !== tagsB.length) return false;
+  for (let index = 0; index < tagsA.length; index += 1) {
+    if (tagsA[index] !== tagsB[index]) return false;
+  }
+  return true;
+}
+
+function mergeRecordFields(baseRec, localRec, remoteRec) {
+  const merged = cloneRecord(remoteRec);
+  let conflicts = 0;
+
+  for (const field of RECORD_SCALAR_FIELDS) {
+    const localChanged = localRec[field] !== baseRec[field];
+    const remoteChanged = remoteRec[field] !== baseRec[field];
+    if (localChanged && !remoteChanged) {
+      merged[field] = localRec[field];
+    } else if (localChanged && remoteChanged && localRec[field] !== remoteRec[field]) {
+      merged[field] = localRec[field];
+      conflicts += 1;
+    }
+  }
+
+  const baseTags = JSON.stringify(baseRec.tags || []);
+  const localTags = JSON.stringify(localRec.tags || []);
+  const remoteTags = JSON.stringify(remoteRec.tags || []);
+  if (localTags !== baseTags && remoteTags === baseTags) {
+    merged.tags = [...localRec.tags];
+  } else if (localTags !== baseTags && remoteTags !== baseTags && localTags !== remoteTags) {
+    const baseSet = new Set(baseRec.tags || []);
+    const localSet = new Set(localRec.tags || []);
+    const remoteSet = new Set(remoteRec.tags || []);
+    merged.tags = [
+      ...new Set([
+        ...(remoteRec.tags || []).filter(tag => localSet.has(tag) || !baseSet.has(tag)),
+        ...(localRec.tags || []).filter(tag => !baseSet.has(tag) && !remoteSet.has(tag))
+      ])
+    ];
+    conflicts += 1;
+  }
+
+  return { record: normalizeRecord(merged), conflicts };
+}
+
+function mergeRecordCollections(base, local, remote) {
+  const baseMap = new Map(base.map(record => [record.id, record]));
+  const localMap = new Map(local.map(record => [record.id, record]));
+  const remoteMap = new Map(remote.map(record => [record.id, record]));
+
+  const baseOrder = base.map(record => record.id);
+  const localExistingOrder = local.filter(record => baseMap.has(record.id)).map(record => record.id);
+  const baseFilteredForLocal = baseOrder.filter(id => localMap.has(id));
+  const localReordered = JSON.stringify(localExistingOrder) !== JSON.stringify(baseFilteredForLocal);
+
+  let conflicts = 0;
+  const merged = [];
+  const placedIds = new Set();
+
+  function resolvePair(id) {
+    const baseRec = baseMap.get(id);
+    const localRec = localMap.get(id);
+    const remoteRec = remoteMap.get(id);
+
+    if (localRec && remoteRec) {
+      if (!baseRec) {
+        if (!recordsEqual(localRec, remoteRec)) conflicts += 1;
+        return cloneRecord(localRec);
+      }
+      if (recordsEqual(baseRec, localRec)) return cloneRecord(remoteRec);
+      if (recordsEqual(baseRec, remoteRec)) return cloneRecord(localRec);
+      const result = mergeRecordFields(baseRec, localRec, remoteRec);
+      conflicts += result.conflicts;
+      return result.record;
+    }
+
+    if (localRec && !remoteRec) {
+      if (!baseRec) return cloneRecord(localRec);
+      if (recordsEqual(baseRec, localRec)) return null;
+      conflicts += 1;
+      return cloneRecord(localRec);
+    }
+
+    if (!localRec && remoteRec) {
+      if (!baseRec) return cloneRecord(remoteRec);
+      if (recordsEqual(baseRec, remoteRec)) return null;
+      conflicts += 1;
+      return cloneRecord(remoteRec);
+    }
+
+    return null;
+  }
+
+  function pushId(id) {
+    if (placedIds.has(id)) return;
+    placedIds.add(id);
+    const resolved = resolvePair(id);
+    if (resolved) merged.push(resolved);
+  }
+
+  if (localReordered) {
+    for (const remoteRec of remote) {
+      if (!baseMap.has(remoteRec.id)) pushId(remoteRec.id);
+    }
+    for (const localRec of local) {
+      pushId(localRec.id);
+    }
+    for (const remoteRec of remote) {
+      pushId(remoteRec.id);
+    }
+  } else {
+    for (const localRec of local) {
+      if (!baseMap.has(localRec.id) && !remoteMap.has(localRec.id)) {
+        pushId(localRec.id);
+      }
+    }
+    for (const remoteRec of remote) {
+      pushId(remoteRec.id);
+    }
+    for (const localRec of local) {
+      pushId(localRec.id);
+    }
+  }
+
+  return { records: merged, conflicts };
+}
+
+function hasExternalStorageChange() {
+  const readResult = safeStorageGet(STORAGE_KEY);
+  if (!readResult.ok) return false;
+  const currentRaw = readResult.value;
+  const currentMeta = readStoredMeta();
+  return currentRaw !== state.lastSyncedRecordsRaw
+    || currentMeta.revision !== state.recordsRevision
+    || currentMeta.replaceToken !== state.recordsReplaceToken;
+}
+
+function syncFromExternalStorage() {
+  const loaded = loadRecordsFromStorage({ recoverInvalid: false });
+  if (loaded.storageUnavailable) return false;
+  if (loaded.invalid) {
+    setCatalogStatus("저장소 데이터가 손상되어 외부 동기화를 중단했습니다.", "warning");
+    return false;
+  }
+  const replaceTokenChanged = loaded.replaceToken !== state.recordsReplaceToken;
+  const externalReset = loaded.raw === null;
+  state.records = loaded.records;
+  state.baseRecords = cloneRecords(loaded.records);
+  state.lastSyncedRecordsRaw = loaded.raw;
+  state.recordsRevision = loaded.revision;
+  state.recordsReplaceToken = loaded.replaceToken;
+  if (externalReset || replaceTokenChanged) {
+    bumpCollectionGeneration();
+  } else if (
+    state.isRefreshing
+    && state.refreshSnapshotIds.size > 0
+    && !state.records.some(record => state.refreshSnapshotIds.has(record.id))
+  ) {
+    state.refreshController?.abort();
+  }
+  render();
+  renderCatalogResults();
+  return true;
+}
+
+function handleStorageEvent(event) {
+  if (!event) return;
+  if (event.key !== null && event.key !== STORAGE_KEY && event.key !== STORAGE_META_KEY) return;
+  if (!hasExternalStorageChange()) return;
+  syncFromExternalStorage();
+}
+
+function bumpCollectionGeneration() {
+  state.collectionGeneration += 1;
+  state.refreshController?.abort();
+  state.refreshController = null;
+  for (const controller of state.pendingCatalogAddControllers.values()) {
+    controller.abort();
+  }
+  state.pendingCatalogAddControllers.clear();
+  state.pendingCatalogAdds.clear();
+  if (els.catalogSearchStatus.textContent === "컬렉션에 추가 중입니다...") {
+    setCatalogStatus("");
+  }
 }
 
 function snapshotCollectionState() {
   return {
     records: cloneRecords(state.records),
+    baseRecords: cloneRecords(state.baseRecords),
     filter: state.filter,
     genre: state.genre,
     sort: state.sort,
@@ -355,6 +930,7 @@ function snapshotCollectionState() {
 
 function restoreCollectionState(snapshot) {
   state.records = cloneRecords(snapshot.records);
+  state.baseRecords = cloneRecords(snapshot.baseRecords || snapshot.records);
   state.filter = snapshot.filter;
   state.genre = snapshot.genre;
   state.sort = snapshot.sort;
@@ -363,11 +939,73 @@ function restoreCollectionState(snapshot) {
   state.theme = THEMES.has(snapshot.theme) ? snapshot.theme : "light";
 }
 
-function commitCollectionChange(mutator, failureMessage) {
-  const snapshot = snapshotCollectionState();
-  mutator();
+function commitCollectionChange(mutator, failureMessage, { replaceAll = false, abortOnExternalReplace = false } = {}) {
+  if (state.preservedCorruptKeys.has(STORAGE_KEY)) {
+    const overwrite = confirm("백업하지 못한 손상 데이터가 저장소에 남아 있습니다. 지금 저장하면 기존 손상 데이터를 덮어씁니다. 계속할까요?");
+    if (!overwrite) return false;
+  }
 
-  if (render()) return true;
+  const externalChanged = hasExternalStorageChange();
+  if (replaceAll && externalChanged) {
+    const overwrite = confirm("다른 탭에서 컬렉션이 변경되었습니다. 그래도 현재 작업으로 덮어쓸까요?");
+    if (!overwrite) {
+      syncFromExternalStorage();
+      return false;
+    }
+  }
+
+  const snapshot = snapshotCollectionState();
+  const baseSnapshot = cloneRecords(state.baseRecords);
+  mutator();
+  state.records = state.records.map(normalizeRecord);
+
+  let mergedInfo = null;
+  let nextReplaceToken = state.recordsReplaceToken;
+  let externalReplaced = false;
+  if (!replaceAll && externalChanged) {
+    const remoteLoaded = loadRecordsFromStorage({ recoverInvalid: false });
+    if (remoteLoaded.invalid) {
+      restoreCollectionState(snapshot);
+      render();
+      setCatalogStatus("저장소 데이터가 손상되어 병합을 중단했습니다. 손상된 원본을 보존했습니다.", "warning");
+      alert("저장소 데이터가 손상되어 변경사항을 저장하지 않았습니다.");
+      return false;
+    }
+    if (!remoteLoaded.storageUnavailable) {
+      externalReplaced = remoteLoaded.raw === null
+        || remoteLoaded.replaceToken !== state.recordsReplaceToken;
+      if (abortOnExternalReplace && externalReplaced) {
+        restoreCollectionState(snapshot);
+        syncFromExternalStorage();
+        return false;
+      }
+      nextReplaceToken = remoteLoaded.replaceToken;
+      mergedInfo = mergeRecordCollections(baseSnapshot, state.records, remoteLoaded.records);
+      state.records = mergedInfo.records;
+    }
+  }
+
+  if (saveRecords({ replaceAll, replaceToken: nextReplaceToken })) {
+    if (externalReplaced) bumpCollectionGeneration();
+    const prefsChanged = state.filter !== snapshot.filter
+      || state.genre !== snapshot.genre
+      || state.sort !== snapshot.sort
+      || state.columns !== snapshot.columns
+      || state.viewMode !== snapshot.viewMode
+      || state.theme !== snapshot.theme;
+    if (prefsChanged || replaceAll) savePrefs();
+    render();
+    renderCatalogResults();
+    if (mergedInfo) {
+      setCatalogStatus(
+        mergedInfo.conflicts > 0
+          ? "다른 탭의 변경사항과 병합했습니다. 같은 항목이 동시에 수정되어 내용을 확인하세요."
+          : "다른 탭의 변경사항과 병합해 저장했습니다.",
+        mergedInfo.conflicts > 0 ? "warning" : "success"
+      );
+    }
+    return true;
+  }
 
   restoreCollectionState(snapshot);
   render();
@@ -579,8 +1217,25 @@ function lookupResultCover(result, size = 250) {
   return result.coverURL || albumCoverUrl(result.id, size);
 }
 
-function sleep(ms) {
-  return new Promise(resolve => window.setTimeout(resolve, ms));
+function createAbortError() {
+  const error = new Error("Aborted");
+  error.name = "AbortError";
+  return error;
+}
+
+function sleep(ms, signal = undefined) {
+  if (signal?.aborted) return Promise.reject(createAbortError());
+  return new Promise((resolve, reject) => {
+    const timerId = window.setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    function onAbort() {
+      window.clearTimeout(timerId);
+      reject(createAbortError());
+    }
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 function retryDelay(response, attempt) {
@@ -603,16 +1258,18 @@ async function fetchMusicBrainzJson(url, { signal, retries = 2 } = {}) {
     } catch (error) {
       if (error.name === "AbortError" || attempt === retries) throw error;
       lastError = error;
-      await sleep(900 * 2 ** attempt);
+      await sleep(900 * 2 ** attempt, signal);
       continue;
     }
 
     if (response.ok) return response.json();
     if (!MUSICBRAINZ_RETRY_STATUSES.has(response.status) || attempt === retries) {
-      throw new Error(`검색 서비스 오류 ${response.status}`);
+      const error = new Error(`검색 서비스 오류 ${response.status}`);
+      error.status = response.status;
+      throw error;
     }
 
-    await sleep(retryDelay(response, attempt));
+    await sleep(retryDelay(response, attempt), signal);
   }
 
   if (lastError) throw lastError;
@@ -677,6 +1334,12 @@ async function fetchAlbumCandidates(query, limit = 10, signal = undefined) {
   return (payload["release-groups"] || []).filter(result => result.id && result.title);
 }
 
+function cancelDialogAlbumRequests() {
+  state.albumApplyToken += 1;
+  state.albumApplyController?.abort();
+  state.albumApplyController = null;
+}
+
 async function searchAlbums() {
   const query = lookupSearchText();
   if (!query) {
@@ -684,6 +1347,7 @@ async function searchAlbums() {
     return;
   }
 
+  cancelDialogAlbumRequests();
   state.albumLookupController?.abort();
   state.albumLookupController = new AbortController();
   state.albumResults = [];
@@ -737,20 +1401,36 @@ function bestGenre(detail) {
   return genreForCollection(genres[0]?.name || "");
 }
 
-async function lookupAlbumDetails(id) {
+async function lookupAlbumDetails(id, { signal } = {}) {
   const params = new URLSearchParams({
     inc: "genres+tags",
     fmt: "json"
   });
-  return fetchMusicBrainzJson(`${MUSICBRAINZ_RELEASE_GROUP_URL}${id}?${params}`, { retries: 1 }).catch(() => null);
+  return fetchMusicBrainzJson(`${MUSICBRAINZ_RELEASE_GROUP_URL}${id}?${params}`, { signal, retries: 1 }).catch(error => {
+    if (error?.name === "AbortError") throw error;
+    return null;
+  });
 }
 
 async function applyAlbumResult(id) {
   const result = state.albumResults.find(item => item.id === id);
   if (!result) return;
 
+  cancelDialogAlbumRequests();
+  const token = state.albumApplyToken;
+  const controller = new AbortController();
+  state.albumApplyController = controller;
+
   setLookupStatus("선택한 앨범의 장르 정보를 확인 중입니다...");
-  const detail = await lookupAlbumDetails(id).catch(() => null);
+  let detail = null;
+  try {
+    detail = await lookupAlbumDetails(id, { signal: controller.signal });
+  } catch (error) {
+    if (error?.name === "AbortError") return;
+    detail = null;
+  }
+  if (token !== state.albumApplyToken || controller.signal.aborted) return;
+
   const genre = detail ? bestGenre(detail) : "";
   const year = (result["first-release-date"] || "").slice(0, 4);
   const tags = [
@@ -758,22 +1438,26 @@ async function applyAlbumResult(id) {
     ...(detail?.genres || []).slice(0, 3).map(item => item.name),
     result["primary-type"]
   ].filter(Boolean);
+  const coverUrl = albumCoverUrl(id, 500);
 
   els.titleInput.value = result.title || "";
   els.artistInput.value = artistCreditName(result);
   els.yearInput.value = year;
   if (genre) renderGenreInputOptions(genre);
-  els.coverInput.value = albumCoverUrl(id, 500);
+  els.coverInput.value = coverUrl;
   els.coverFileInput.value = "";
   els.tagsInput.value = [...new Set(tags)].join(", ");
-  els.notesInput.value = [els.notesInput.value, `MusicBrainz: ${musicBrainzUrl(id)}`].filter(Boolean).join("\n");
+  els.notesInput.value = upsertMusicBrainzNote(els.notesInput.value, id);
   els.lookupSourceLink.href = musicBrainzUrl(id);
   state.coverDraft = "";
+  state.coverRemoved = false;
+  state.initialCoverUrl = coverUrl;
+  updateClearCoverButton();
   setLookupStatus("앨범 정보를 입력칸에 반영했습니다. 컨디션/프레싱만 확인해서 저장하세요.", "success");
 }
 
-async function recordFromCatalogResult(result) {
-  const detail = await lookupAlbumDetails(result.id).catch(() => null);
+async function recordFromCatalogResult(result, signal = undefined) {
+  const detail = await lookupAlbumDetails(result.id, { signal });
   const genre = detail ? bestGenre(detail) : "";
   const year = (result["first-release-date"] || "").slice(0, 4);
   const tags = [
@@ -811,12 +1495,17 @@ async function addCatalogResult(id, targetRecordId = "") {
     return;
   }
 
+  const generation = state.collectionGeneration;
+  const controller = new AbortController();
   state.pendingCatalogAdds.add(id);
+  state.pendingCatalogAddControllers.set(id, controller);
   renderCatalogResults();
   setCatalogStatus("컬렉션에 추가 중입니다...");
 
   try {
-    const record = await recordFromCatalogResult(result);
+    const record = await recordFromCatalogResult(result, controller.signal);
+    if (generation !== state.collectionGeneration || controller.signal.aborted) return;
+
     if (state.records.some(item => recordKey(item) === key)) {
       setCatalogStatus("이미 컬렉션에 있는 LP입니다.", "warning");
       return;
@@ -830,16 +1519,23 @@ async function addCatalogResult(id, targetRecordId = "") {
         state.records.unshift(record);
       }
       state.sort = "manual";
-    }, "저장 공간이 부족해 검색 결과를 컬렉션에 추가하지 못했습니다.");
+    }, "저장 공간이 부족해 검색 결과를 컬렉션에 추가하지 못했습니다.", { abortOnExternalReplace: true });
 
-    if (committed) {
+    if (committed && els.catalogSearchStatus.dataset.tone !== "warning") {
       setCatalogStatus(`${record.artist} - ${record.title} 추가됨`, "success");
     }
   } catch (error) {
+    if (error?.name === "AbortError" || generation !== state.collectionGeneration) return;
     console.error("검색 결과 추가에 실패했습니다.", error);
     setCatalogStatus(`LP 추가에 실패했습니다: ${error.message}`, "warning");
   } finally {
-    state.pendingCatalogAdds.delete(id);
+    if (state.pendingCatalogAddControllers.get(id) === controller) {
+      state.pendingCatalogAddControllers.delete(id);
+      state.pendingCatalogAdds.delete(id);
+    }
+    if (!state.pendingCatalogAdds.size && els.catalogSearchStatus.textContent === "컬렉션에 추가 중입니다...") {
+      setCatalogStatus("");
+    }
     renderCatalogResults();
   }
 }
@@ -937,15 +1633,19 @@ function loadSampleCollection() {
     state.sort = "manual";
     state.viewMode = "board";
     state.columns = Math.max(4, Math.min(6, state.columns));
-  }, "저장 공간이 부족해 샘플 컬렉션을 불러오지 못했습니다.");
+  }, "저장 공간이 부족해 샘플 컬렉션을 불러오지 못했습니다.", { replaceAll: true });
 
-  if (committed) setCatalogStatus("샘플 컬렉션 4장을 불러왔습니다. 필요하면 JSON으로 내보내거나 초기화할 수 있습니다.", "success");
+  if (committed) {
+    bumpCollectionGeneration();
+    setCatalogStatus("샘플 컬렉션 4장을 불러왔습니다. 필요하면 JSON으로 내보내거나 초기화할 수 있습니다.", "success");
+  }
 }
 
 function clearFilters() {
   state.filter = "all";
   state.genre = "all";
   render();
+  savePrefs();
 }
 
 function renderBoard(records) {
@@ -997,11 +1697,27 @@ function render() {
     button.classList.toggle("is-active", active);
     button.setAttribute("aria-pressed", String(active));
   });
-  return save();
+  return true;
+}
+
+function updateClearCoverButton(record = null) {
+  if (!els.clearCoverButton) return;
+  const coverInputValue = els.coverInput.value.trim();
+  const targetRecord = record || findRecord(els.recordId.value)
+    || (state.dialogBaseRecord?.id === els.recordId.value ? state.dialogBaseRecord : null);
+  const existingCover = typeof targetRecord?.cover === "string" ? targetRecord.cover.trim() : "";
+  const hasExistingCustomCover = Boolean(existingCover && existingCover !== PLACEHOLDER_COVER);
+  const hasCover = Boolean(state.coverDraft || coverInputValue || (!state.coverRemoved && hasExistingCustomCover));
+  els.clearCoverButton.disabled = !hasCover;
 }
 
 function openDialog(record = null) {
+  cancelDialogAlbumRequests();
+  state.albumLookupController?.abort();
+  state.albumLookupController = null;
   state.coverDraft = "";
+  state.coverRemoved = false;
+  state.dialogBaseRecord = record ? cloneRecord(normalizeRecord(record)) : null;
   state.albumResults = [];
   renderAlbumResults();
   els.form.reset();
@@ -1022,19 +1738,38 @@ function openDialog(record = null) {
   els.priceInput.value = record?.price || "";
   els.quantityInput.value = record?.quantity || 1;
   els.tagsInput.value = record?.tags?.join(", ") || "";
-  els.coverInput.value = record?.cover && !record.cover.startsWith("data:") ? record.cover : "";
+  const recordCover = typeof record?.cover === "string" ? record.cover.trim() : "";
+  state.initialCoverUrl = /^https?:\/\//i.test(recordCover) ? recordCover : "";
+  els.coverInput.value = state.initialCoverUrl;
   els.notesInput.value = record?.notes || "";
   els.deleteRecordButton.hidden = !record;
+  updateClearCoverButton(record);
   els.dialog.showModal();
 }
 
 function closeDialog() {
+  cancelDialogAlbumRequests();
+  state.albumLookupController?.abort();
+  state.albumLookupController = null;
+  state.dialogBaseRecord = null;
   els.dialog.close();
 }
 
 function recordFromForm() {
   const id = els.recordId.value || createId();
   const existing = state.records.find(record => record.id === id);
+  const fallbackCover = state.dialogBaseRecord?.id === id ? state.dialogBaseRecord.cover : "";
+  const coverInputValue = els.coverInput.value.trim();
+  let cover;
+  if (state.coverDraft) {
+    cover = state.coverDraft;
+  } else if (coverInputValue) {
+    cover = coverInputValue;
+  } else if (state.coverRemoved || state.initialCoverUrl) {
+    cover = PLACEHOLDER_COVER;
+  } else {
+    cover = existing?.cover || fallbackCover || PLACEHOLDER_COVER;
+  }
   return normalizeRecord({
     id,
     title: els.titleInput.value,
@@ -1048,23 +1783,47 @@ function recordFromForm() {
     price: els.priceInput.value,
     quantity: els.quantityInput.value,
     tags: els.tagsInput.value,
-    cover: state.coverDraft || els.coverInput.value || existing?.cover || PLACEHOLDER_COVER,
+    cover,
     notes: els.notesInput.value
   });
 }
 
 function saveRecord(event) {
   event.preventDefault();
-  const record = recordFromForm();
+  const formRecord = recordFromForm();
+  const dialogBase = state.dialogBaseRecord;
+  if (dialogBase && dialogBase.id === formRecord.id && !state.records.some(item => item.id === formRecord.id)) {
+    if (recordsEqual(dialogBase, formRecord)) {
+      setCatalogStatus("편집 중이던 LP가 다른 탭에서 삭제되어 저장하지 않았습니다.", "warning");
+      closeDialog();
+      return;
+    }
+    if (!confirm("편집 중이던 LP가 다른 탭에서 삭제되었습니다. 수정한 내용으로 다시 추가할까요?")) {
+      return;
+    }
+  }
+  let dialogConflicts = 0;
   const committed = commitCollectionChange(() => {
-    const index = state.records.findIndex(item => item.id === record.id);
+    const index = state.records.findIndex(item => item.id === formRecord.id);
     if (index >= 0) {
-      state.records[index] = record;
+      const current = state.records[index];
+      if (dialogBase && dialogBase.id === formRecord.id && !recordsEqual(dialogBase, current)) {
+        const merged = mergeRecordFields(dialogBase, formRecord, current);
+        dialogConflicts = merged.conflicts;
+        state.records[index] = merged.record;
+      } else {
+        state.records[index] = formRecord;
+      }
     } else {
-      state.records.unshift(record);
+      state.records.unshift(formRecord);
     }
   }, "저장 공간이 부족해 LP 정보를 저장하지 못했습니다.");
-  if (committed) closeDialog();
+  if (committed) {
+    if (dialogConflicts > 0) {
+      setCatalogStatus("편집 중 다른 탭에서 변경된 내용과 병합했습니다. 저장된 값을 확인하세요.", "warning");
+    }
+    closeDialog();
+  }
 }
 
 function deleteRecord() {
@@ -1118,13 +1877,16 @@ function importJson(file) {
   reader.addEventListener("load", () => {
     try {
       const parsed = JSON.parse(String(reader.result));
-      const records = Array.isArray(parsed) ? parsed : parsed.records;
+      const records = Array.isArray(parsed) ? parsed : parsed?.records;
       if (!Array.isArray(records)) throw new Error("Invalid collection file");
+      const validRecords = records.filter(isPlainRecordObject);
+      if (records.length > 0 && !validRecords.length) throw new Error("Invalid collection file");
       if (!confirm("현재 컬렉션을 가져온 JSON으로 교체할까요?")) return;
-      commitCollectionChange(() => {
-        state.records = records.map(normalizeRecord);
+      const committed = commitCollectionChange(() => {
+        state.records = validRecords.map(normalizeRecord);
         state.sort = "manual";
-      }, "저장 공간이 부족해 가져온 컬렉션을 저장하지 못했습니다.");
+      }, "저장 공간이 부족해 가져온 컬렉션을 저장하지 못했습니다.", { replaceAll: true });
+      if (committed) bumpCollectionGeneration();
     } catch (error) {
       alert(`가져오기에 실패했습니다: ${error.message}`);
     }
@@ -1132,36 +1894,80 @@ function importJson(file) {
   reader.readAsText(file);
 }
 
-function compactNotes(notes) {
+function extractMusicBrainzId(record) {
+  const uuidPattern = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i;
+  const notesMatch = String(record?.notes || "").match(
+    new RegExp(`musicbrainz\\.org/release-group/${uuidPattern.source}`, "i")
+  );
+  if (notesMatch) return notesMatch[1].toLowerCase();
+  const coverMatch = String(record?.cover || "").match(
+    new RegExp(`coverartarchive\\.org/release-group/${uuidPattern.source}`, "i")
+  );
+  if (coverMatch) return coverMatch[1].toLowerCase();
+  return "";
+}
+
+function upsertMusicBrainzNote(notes, id) {
+  const sourceLine = `MusicBrainz: ${musicBrainzUrl(id)}`;
+  const lines = String(notes || "").split("\n");
+  let replaced = false;
+  const nextLines = [];
+
+  for (const rawLine of lines) {
+    if (/^MusicBrainz:/i.test(rawLine.trim())) {
+      if (!replaced) {
+        nextLines.push(sourceLine);
+        replaced = true;
+      }
+      continue;
+    }
+    nextLines.push(rawLine);
+  }
+
+  if (!replaced) {
+    const trimmed = nextLines.join("\n").trim();
+    return [trimmed, sourceLine].filter(Boolean).join("\n");
+  }
+
+  return nextLines.join("\n").trim();
+}
+
+function musicBrainzNoteLines(notes) {
   return String(notes || "")
     .split("\n")
     .map(line => line.trim())
-    .filter(line => line && !/topsters?|last\.fm|imported from|^MusicBrainz:/i.test(line))
-    .join("\n");
+    .filter(line => /^MusicBrainz:/i.test(line));
 }
 
-function cleanTags(tags) {
-  return [...new Set((tags || []).filter(tag => !/^topsters?$/i.test(tag)))];
+function hasMusicBrainzNoteChanged(originalNotes, currentNotes) {
+  const originalLines = musicBrainzNoteLines(originalNotes);
+  const currentLines = musicBrainzNoteLines(currentNotes);
+  if (originalLines.length !== currentLines.length) return true;
+  if (originalLines.some((line, index) => line !== currentLines[index])) return true;
+  return extractMusicBrainzId({ notes: originalNotes }) !== extractMusicBrainzId({ notes: currentNotes });
 }
 
-function cleanLegacyRecord(record) {
-  return normalizeRecord({
-    ...record,
-    tags: cleanTags(record.tags),
-    notes: compactNotes(record.notes)
-  });
+function matchesText(recordValue, candidateValue) {
+  const left = normalizedText(recordValue);
+  const right = normalizedText(candidateValue);
+  if (!left || !right) return { exact: false, partial: false };
+  if (left === right) return { exact: true, partial: true };
+  const shorter = left.length <= right.length ? left : right;
+  const longer = left.length <= right.length ? right : left;
+  return {
+    exact: false,
+    partial: shorter.length >= 3 && longer.includes(shorter)
+  };
 }
 
 function albumMatchScore(record, candidate) {
-  const recordTitle = normalizedText(record.title);
-  const recordArtist = normalizedText(record.artist);
-  const candidateTitle = normalizedText(candidate.title);
-  const candidateArtist = normalizedText(artistCreditName(candidate));
+  const titleMatch = matchesText(record.title, candidate.title);
+  const artistMatch = matchesText(record.artist, artistCreditName(candidate));
+  if (!titleMatch.partial || !artistMatch.partial) return 0;
+
   let score = Number(candidate.score || 0);
-  if (candidateTitle === recordTitle) score += 80;
-  if (candidateArtist === recordArtist) score += 80;
-  if (candidateTitle.includes(recordTitle) || recordTitle.includes(candidateTitle)) score += 24;
-  if (candidateArtist.includes(recordArtist) || recordArtist.includes(candidateArtist)) score += 24;
+  score += titleMatch.exact ? 80 : 24;
+  score += artistMatch.exact ? 80 : 24;
   return score;
 }
 
@@ -1170,88 +1976,211 @@ function bestAlbumMatch(record, candidates) {
   return match && albumMatchScore(record, match) >= 124 ? match : null;
 }
 
-async function enrichRecord(record) {
-  const baseRecord = cleanLegacyRecord(record);
-  const query = [record.title, record.artist].filter(Boolean).join(" ");
-  if (!query) return { record: baseRecord, matched: false };
+async function fetchReleaseGroupById(id, signal = undefined) {
+  const params = new URLSearchParams({
+    inc: "artist-credits+genres+tags",
+    fmt: "json"
+  });
+  const detail = await fetchMusicBrainzJson(`${MUSICBRAINZ_RELEASE_GROUP_URL}${id}?${params}`, {
+    signal,
+    retries: 1
+  });
+  return detail && detail.id ? detail : null;
+}
 
-  const candidates = await fetchAlbumCandidates(query, 5);
-  const match = bestAlbumMatch(record, candidates);
-  if (!match) return { record: baseRecord, matched: false };
-
-  const detail = await lookupAlbumDetails(match.id).catch(() => null);
+function buildEnrichedRecord(baseRecord, match, detail) {
   const genre = detail ? bestGenre(detail) : "";
-  const year = (match["first-release-date"] || "").slice(0, 4);
-  const tags = cleanTags(baseRecord.tags);
-  const sourceLine = `MusicBrainz: ${musicBrainzUrl(match.id)}`;
+  const year = (match["first-release-date"] || detail?.["first-release-date"] || "").slice(0, 4);
   const shouldReplaceCover = !baseRecord.cover
     || baseRecord.cover === PLACEHOLDER_COVER
     || /lastfm\.freetls\.fastly\.net|coverartarchive\.org/i.test(baseRecord.cover);
 
+  return normalizeRecord({
+    ...baseRecord,
+    title: match.title || baseRecord.title,
+    artist: artistCreditName(match) || artistCreditName(detail || {}) || baseRecord.artist,
+    year: year || baseRecord.year,
+    genre: genre || baseRecord.genre,
+    cover: shouldReplaceCover ? albumCoverUrl(match.id, 500) : baseRecord.cover,
+    tags: [...new Set([...(baseRecord.tags || []), genre, match["primary-type"] || detail?.["primary-type"]].filter(Boolean))],
+    notes: upsertMusicBrainzNote(baseRecord.notes, match.id)
+  });
+}
+
+async function enrichRecord(record, signal = undefined) {
+  const baseRecord = normalizeRecord(record);
+  const existingId = extractMusicBrainzId(baseRecord);
+
+  if (existingId) {
+    let detail = null;
+    try {
+      detail = await fetchReleaseGroupById(existingId, signal);
+    } catch (error) {
+      if (error?.name === "AbortError" || error?.status !== 404) throw error;
+    }
+    if (detail) {
+      return {
+        record: buildEnrichedRecord(baseRecord, detail, detail),
+        matched: true,
+        matchedId: detail.id
+      };
+    }
+  }
+
+  if (!baseRecord.title || !baseRecord.artist) {
+    return { record: baseRecord, matched: false, matchedId: "" };
+  }
+
+  const query = [baseRecord.title, baseRecord.artist].filter(Boolean).join(" ");
+  const candidates = await fetchAlbumCandidates(query, 5, signal);
+  const match = bestAlbumMatch(baseRecord, candidates);
+  if (!match) return { record: baseRecord, matched: false, matchedId: "" };
+
+  const detail = await lookupAlbumDetails(match.id, { signal }).catch(error => {
+    if (error?.name === "AbortError") throw error;
+    return null;
+  });
   return {
-    record: normalizeRecord({
-      ...baseRecord,
-      title: match.title || baseRecord.title,
-      artist: artistCreditName(match) || baseRecord.artist,
-      year: year || baseRecord.year,
-      genre: genre || baseRecord.genre,
-      cover: shouldReplaceCover ? albumCoverUrl(match.id, 500) : baseRecord.cover,
-      tags: [...new Set([...tags, genre, match["primary-type"]].filter(Boolean))],
-      notes: [baseRecord.notes, sourceLine].filter(Boolean).join("\n")
-    }),
-    matched: true
+    record: buildEnrichedRecord(baseRecord, match, detail),
+    matched: true,
+    matchedId: match.id
   };
 }
 
+function mergeRefreshedRecord(current, entry) {
+  if (!entry || !entry.matched) return current;
+  const { original, record: enriched, matchedId } = entry;
+  if (
+    normalizedText(current.title) !== normalizedText(original.title)
+    || normalizedText(current.artist) !== normalizedText(original.artist)
+    || hasMusicBrainzNoteChanged(original.notes, current.notes)
+    || extractMusicBrainzId(current) !== extractMusicBrainzId(original)
+  ) {
+    return current;
+  }
+
+  const merged = cloneRecord(current);
+  for (const field of ["title", "artist", "year", "genre", "cover"]) {
+    if (current[field] === original[field]) {
+      merged[field] = enriched[field];
+    }
+  }
+
+  const addedTags = (enriched.tags || []).filter(tag => !(original.tags || []).includes(tag));
+  merged.tags = [...new Set([...(current.tags || []), ...addedTags])];
+
+  if (current.notes === original.notes) {
+    merged.notes = enriched.notes;
+  } else if (matchedId) {
+    merged.notes = upsertMusicBrainzNote(current.notes, matchedId);
+  }
+
+  return normalizeRecord(merged);
+}
+
 async function refreshRecords() {
+  if (state.isRefreshing) return;
   if (!state.records.length) {
     alert("최신화할 LP가 없습니다.");
     return;
   }
 
   const buttonLabel = els.refreshRecordsButton.innerHTML;
+  const snapshot = cloneRecords(state.records.map(normalizeRecord));
+  const generation = state.collectionGeneration;
+  const controller = new AbortController();
+  state.isRefreshing = true;
+  state.refreshController = controller;
+  state.refreshSnapshotIds = new Set(snapshot.map(item => item.id));
   els.refreshRecordsButton.disabled = true;
   els.refreshRecordsButton.innerHTML = `<span aria-hidden="true">...</span> 확인 중`;
 
   let matchedCount = 0;
   let unmatchedCount = 0;
   let failedCount = 0;
-  const refreshed = [];
-  const total = state.records.length;
+  const enrichedById = new Map();
+  const total = snapshot.length;
+  let aborted = false;
 
-  for (const [index, record] of state.records.entries()) {
-    els.refreshRecordsButton.innerHTML = `<span aria-hidden="true">...</span> ${index + 1}/${total}`;
+  try {
+    for (let index = 0; index < snapshot.length; index += 1) {
+      if (controller.signal.aborted || state.collectionGeneration !== generation) {
+        aborted = true;
+        break;
+      }
 
-    try {
-      if (index > 0) await sleep(MUSICBRAINZ_REFRESH_DELAY);
-      const result = await enrichRecord(normalizeRecord(record));
-      if (result.matched) matchedCount += 1;
-      if (!result.matched) unmatchedCount += 1;
-      refreshed.push(result.record);
-    } catch (error) {
-      failedCount += 1;
-      refreshed.push(cleanLegacyRecord(normalizeRecord(record)));
+      const original = snapshot[index];
+      els.refreshRecordsButton.innerHTML = `<span aria-hidden="true">...</span> ${index + 1}/${total}`;
+
+      if (!state.records.some(item => item.id === original.id)) continue;
+
+      try {
+        if (index > 0) await sleep(MUSICBRAINZ_REFRESH_DELAY, controller.signal);
+        if (controller.signal.aborted || state.collectionGeneration !== generation) {
+          aborted = true;
+          break;
+        }
+        if (!state.records.some(item => item.id === original.id)) continue;
+
+        const result = await enrichRecord(original, controller.signal);
+        if (controller.signal.aborted || state.collectionGeneration !== generation) {
+          aborted = true;
+          break;
+        }
+        if (result.matched) {
+          enrichedById.set(original.id, {
+            original,
+            record: result.record,
+            matched: true,
+            matchedId: result.matchedId
+          });
+        } else {
+          unmatchedCount += 1;
+        }
+      } catch (error) {
+        if (error?.name === "AbortError" || controller.signal.aborted || state.collectionGeneration !== generation) {
+          aborted = true;
+          break;
+        }
+        failedCount += 1;
+      }
     }
+
+    if (hasExternalStorageChange() && !syncFromExternalStorage()) return;
+    if (aborted || controller.signal.aborted || state.collectionGeneration !== generation) return;
+    if (!state.records.some(item => state.refreshSnapshotIds.has(item.id))) return;
+
+    const committed = commitCollectionChange(() => {
+      matchedCount = 0;
+      state.records = state.records.map(current => {
+        const merged = mergeRefreshedRecord(current, enrichedById.get(current.id));
+        if (merged !== current) matchedCount += 1;
+        return merged;
+      });
+    }, "저장 공간이 부족해 최신화 결과를 저장하지 못했습니다.", { abortOnExternalReplace: true });
+
+    if (!committed) return;
+
+    const summary = [
+      `${matchedCount}개 갱신`,
+      unmatchedCount ? `${unmatchedCount}개 미매칭` : "",
+      failedCount ? `${failedCount}개 일시 실패` : ""
+    ].filter(Boolean).join(", ");
+    alert(`최신화 완료: ${summary}${failedCount ? "\n검색 서비스가 불안정하면 잠시 후 다시 눌러 주세요." : ""}`);
+  } finally {
+    if (state.refreshController === controller) {
+      state.refreshController = null;
+    }
+    state.refreshSnapshotIds.clear();
+    state.isRefreshing = false;
+    els.refreshRecordsButton.disabled = false;
+    els.refreshRecordsButton.innerHTML = buttonLabel;
   }
-
-  const committed = commitCollectionChange(() => {
-    state.records = refreshed;
-  }, "저장 공간이 부족해 최신화 결과를 저장하지 못했습니다.");
-  els.refreshRecordsButton.disabled = false;
-  els.refreshRecordsButton.innerHTML = buttonLabel;
-
-  if (!committed) return;
-
-  const summary = [
-    `${matchedCount}개 갱신`,
-    unmatchedCount ? `${unmatchedCount}개 미매칭` : "",
-    failedCount ? `${failedCount}개 일시 실패` : ""
-  ].filter(Boolean).join(", ");
-  alert(`최신화 완료: ${summary}${failedCount ? "\\n검색 서비스가 불안정하면 잠시 후 다시 눌러 주세요." : ""}`);
 }
 
 function resetCollection() {
-  if (!state.records.length) {
+  const hasStoredBackups = listStorageBackupKeys().length > 0;
+  if (!state.records.length && !state.preservedCorruptKeys.size && !hasStoredBackups) {
     alert("이미 빈 컬렉션입니다.");
     return;
   }
@@ -1259,24 +2188,34 @@ function resetCollection() {
   const confirmed = confirm("현재 브라우저에 저장된 모든 LP를 삭제하고 빈 컬렉션으로 초기화할까요? JSON 백업이 없다면 되돌릴 수 없습니다.");
   if (!confirmed) return;
 
+  bumpCollectionGeneration();
+  cancelDialogAlbumRequests();
   state.records = [];
+  state.baseRecords = [];
   state.filter = "all";
   state.genre = "all";
   state.sort = "manual";
   state.columns = 5;
   state.dragId = null;
   state.dragCatalogResultId = null;
-  state.pendingCatalogAdds.clear();
   state.albumResults = [];
   state.albumLookupController?.abort();
   state.catalogResults = [];
   state.catalogQuery = "";
   state.catalogSearchController?.abort();
+  state.preservedCorruptKeys.clear();
   els.searchInput.value = "";
   renderCatalogResults();
   setCatalogStatus("");
-  localStorage.removeItem(STORAGE_KEY);
-  localStorage.removeItem(PREFS_KEY);
+  safeStorageRemove(STORAGE_KEY);
+  const resetToken = createRevision();
+  safeStorageSet(STORAGE_META_KEY, JSON.stringify({ revision: resetToken, updatedAt: Date.now(), replaceToken: resetToken }));
+  const resetMeta = readStoredMeta();
+  safeStorageRemove(PREFS_KEY);
+  pruneStorageBackups(0);
+  state.lastSyncedRecordsRaw = null;
+  state.recordsRevision = resetMeta.revision;
+  state.recordsReplaceToken = resetMeta.replaceToken;
   render();
   alert("컬렉션을 초기화했습니다.");
 }
@@ -1713,6 +2652,12 @@ function bindEvents() {
   els.clearFiltersButton.addEventListener("click", clearFilters);
   els.closeDialogButton.addEventListener("click", closeDialog);
   els.cancelDialogButton.addEventListener("click", closeDialog);
+  els.dialog.addEventListener("close", () => {
+    cancelDialogAlbumRequests();
+    state.albumLookupController?.abort();
+    state.albumLookupController = null;
+    state.dialogBaseRecord = null;
+  });
   els.form.addEventListener("submit", saveRecord);
   els.deleteRecordButton.addEventListener("click", deleteRecord);
   els.albumLookupButton.addEventListener("click", searchAlbums);
@@ -1757,23 +2702,27 @@ function bindEvents() {
   els.genreFilter.addEventListener("change", event => {
     state.genre = event.target.value;
     render();
+    savePrefs();
   });
   els.genreInput.addEventListener("change", updateGenreCustomVisibility);
 
   els.sortSelect.addEventListener("change", event => {
     state.sort = event.target.value;
     render();
+    savePrefs();
   });
 
   els.columnRange.addEventListener("input", event => {
     state.columns = Number(event.target.value);
     render();
+    savePrefs();
   });
 
   els.viewModeButtons.forEach(button => {
     button.addEventListener("click", () => {
       state.viewMode = VIEW_MODES.has(button.dataset.viewMode) ? button.dataset.viewMode : "board";
       render();
+      savePrefs();
     });
   });
 
@@ -1781,6 +2730,7 @@ function bindEvents() {
     button.addEventListener("click", () => {
       state.filter = button.dataset.filter;
       render();
+      savePrefs();
     });
   });
 
@@ -1836,19 +2786,47 @@ function bindEvents() {
     els.boardWrap.classList.remove("is-catalog-drop");
   });
 
+  els.coverInput.addEventListener("input", () => {
+    const coverInputValue = els.coverInput.value.trim();
+    if (coverInputValue) {
+      state.coverDraft = "";
+      state.coverRemoved = false;
+    } else if (state.initialCoverUrl && !state.coverDraft) {
+      state.coverRemoved = true;
+    }
+    updateClearCoverButton();
+  });
+
+  if (els.clearCoverButton) {
+    els.clearCoverButton.addEventListener("click", () => {
+      state.coverDraft = "";
+      state.coverRemoved = true;
+      els.coverInput.value = "";
+      els.coverFileInput.value = "";
+      updateClearCoverButton();
+      setLookupStatus("표지를 기본 이미지로 변경합니다. 저장하면 컬렉션에 반영됩니다.", "muted");
+    });
+  }
+
   els.coverFileInput.addEventListener("change", event => {
     const file = event.target.files?.[0];
     if (!file) return;
     if (file.size > COVER_UPLOAD_LIMIT_BYTES) {
       event.target.value = "";
       state.coverDraft = "";
+      if (!state.coverRemoved && !els.coverInput.value.trim() && state.initialCoverUrl) {
+        els.coverInput.value = state.initialCoverUrl;
+      }
+      updateClearCoverButton();
       setLookupStatus("표지 파일은 900KB 이하만 저장할 수 있습니다. 큰 이미지는 표지 URL을 사용하세요.", "warning");
       return;
     }
     const reader = new FileReader();
     reader.addEventListener("load", () => {
       state.coverDraft = String(reader.result);
+      state.coverRemoved = false;
       els.coverInput.value = "";
+      updateClearCoverButton();
       setLookupStatus("표지 파일을 임시로 불러왔습니다. 저장하면 컬렉션에 반영됩니다.", "success");
     });
     reader.readAsDataURL(file);
@@ -1863,12 +2841,14 @@ function bindEvents() {
   els.themeToggleButton.addEventListener("click", () => {
     state.theme = state.theme === "dark" ? "light" : "dark";
     render();
+    savePrefs();
   });
   els.importFileInput.addEventListener("change", event => {
     const file = event.target.files?.[0];
     if (file) importJson(file);
     event.target.value = "";
   });
+  window.addEventListener("storage", handleStorageEvent);
 }
 
 load();
